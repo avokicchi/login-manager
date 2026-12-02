@@ -1,16 +1,16 @@
 {
     "name": "avokicchi/login-manager",
     "description": "Drop-in PHP login module that's database agnostic, doesn't require any libraries, and supports remember-me functionality.",
-    "license": [
-       "MIT"
-   ],
+    "license": "MIT",
     "require": {
         "php": ">=7.2"
     },
     "autoload": {
-        "psr-0": {
-            "Avokicchi":        "src"
+        "psr-4": {
+            "Avokicchi\\LoginManager\\": "src/Avokicchi/LoginManager/"
         }
     },
-    "minimum-stability": "dev"
+    "scripts": {
+        "test": "php Tests/run.php"
+    }
 }

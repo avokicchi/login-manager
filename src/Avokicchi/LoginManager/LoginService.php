@@ -9,7 +9,6 @@ namespace Avokicchi\LoginManager;
  */
 class LoginService {
 
-    private $_template;
     private $_cookieName = null;
     private $_cookiePath = null;
     private $_cookieDomain = '';
@@ -17,7 +16,7 @@ class LoginService {
     private $_secure=false;
     private $_sessionLifetime=1800;
     private $_pdo=null;
-	private $_extraCondition=null;
+    private $_extraCondition=null;
 
     private $_dbTable = "users";
 
@@ -207,7 +206,7 @@ class LoginService {
     *
     * @param string $key    The key
     * @param string $value  The value
-    * 
+    *
     * @return void
     */
     public function set($key,$value) {
@@ -270,7 +269,7 @@ class LoginService {
     *
     * @param string $field  id|username|password
     * @param string $value  New db column name
-    * 
+    *
     * @return bool
     */
     public function setUserField($field,$value) {
@@ -282,26 +281,30 @@ class LoginService {
             return false;
         }
     }
-	
-	/**
-	* Add extra user condition
-	*
-	* If you need to add extra stuff to the condition to find a user
-	* Use this function.
-	*	
-	* @param string $condition	Extra WHERE condition (without where or and)
-	*
-	*/
+
+    /**
+    * Add extra user condition
+    *
+    * If you need to add extra stuff to the condition to find a user (to leave out deleted or
+    * banned users, for instance), use this function. It applies to logging in and to getUser().
+    *
+    * The condition goes into the query as written, so it must be SQL you wrote yourself: never
+    * put anything in it that came from a visitor (form fields, the url, cookies, headers).
+    *
+    * @param string $condition  Extra WHERE condition (without where or and), like "deleted = 0"
+    *
+    * @return void
+    */
     public function setExtraCondition($condition) {
-		$this->_extraCondition = $condition;
-	}
+        $this->_extraCondition = $condition;
+    }
 
     /**
     * Set inactivity timeout
     *
     * @param integer $timeout  Inactivity time (not accessing the website)in seconds after which the user should be logged out.
     * This value is also used to set the cookie lifetime. If used, it should be set before init.
-    * 
+    *
     * @return void
     */
     public function setInactivityTimeout($timeout) {
@@ -309,10 +312,10 @@ class LoginService {
     }
 
     /**
-    * Function for extra secure pages. Determines whether your login is the result of a login, 
-    * or by an extension of lifetime by a cookie, which is inherently less secure. 
+    * Function for extra secure pages. Determines whether your login is the result of a login,
+    * or by an extension of lifetime by a cookie, which is inherently less secure.
     * You can use this to ask for an extra login action on an extra secure page.
-    * 
+    *
     * @return bool
     */
     public function isLoginSecure() {
@@ -322,27 +325,25 @@ class LoginService {
     /**
     * Initializes login system, starts session, restore login from cookie, etc
     *
-    * @param string $path  The ability to set a sub path where cookies apply to, like /account
-    * 
+    * @param string $path    The ability to set a sub path where cookies apply to, like /account
+    * @param string $domain  The domain the cookies apply to, like .example.com to share a login between
+    *                        subdomains. Empty (the default) means only the host the page is on.
+    *
     * @return void
     */
     public function init($path="/",$domain='') {
+        if($path === null || $path === '') {
+            $path = "/";
+        }
         $this->_urlPath=$path;
-        $this->_cookieDomain=$domain;
+        $this->_cookieDomain=(string)$domain;
         $secure = !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off';
         $this->_secure=$secure;
         $this->ensureStorage();
-        // Start the session
-        ini_set('session.cookie_lifetime', $this->_sessionLifetime);
+        // Start the session. Its cookie is described here and nowhere else.
         session_name('SESSID'.strtoupper($this->_cookieName));
-	session_set_cookie_params(
-	    $this->_sessionLifetime,
-	    $path ?? '/',
-	    $domain,
-	    $secure,
-	    true // httponly
-	);
-        session_start(['cookie_secure' => $secure,'cookie_httponly' => true,'cookie_path' => $path==null ? '/' : $path]);
+        session_set_cookie_params($this->_sessionLifetime, $path, $this->_cookieDomain, $secure, true);//lifetime, path, domain, secure, httponly
+        session_start();
 
         $this->logText("init() path=" . $path . " domain=" . $domain . " secure=" . ($secure ? '1' : '0')
             . " sessionId~" . $this->mask(session_id())
@@ -384,14 +385,14 @@ class LoginService {
                     $lastActivity = is_array($data) && isset($data["last_activity"]) ? intval($data["last_activity"]) : 0;
                     $bag = is_array($data) && isset($data["bag"]) ? $data["bag"] : [];
 
-                    $weekAgo = time() - $this->_inactivityTimeout;
+                    $cutoff = time() - $this->_inactivityTimeout;
                     $this->logText("cookie restore: hash~" . $this->mask($cookieHash) . " userId=" . $userId
-                        . " lastActivity=" . $lastActivity . " weekAgo=" . $weekAgo
+                        . " lastActivity=" . $lastActivity . " cutoff=" . $cutoff
                         . " inactiveFor=" . (time() - $lastActivity) . "s"
                         . " bagSize=" . (is_array($bag) ? count($bag) : 0));
 
-                    if ($lastActivity < $weekAgo) {
-                        $this->logText("cookie restore: EXPIRED (lastActivity " . $lastActivity . " < " . $weekAgo . "), calling logout()");
+                    if ($lastActivity < $cutoff) {
+                        $this->logText("cookie restore: EXPIRED (lastActivity " . $lastActivity . " < " . $cutoff . "), calling logout()");
                         flock($fp, LOCK_UN);
                         fclose($fp);
                         $this->logout();
@@ -431,16 +432,13 @@ class LoginService {
         if ($this->_autoPurge > 0 && mt_rand(1, $this->_autoPurge) === 1) {
             $this->purgeExpired();
         }
-        if(!$this->isLoggedIn()) {
-            @session_regenerate_id();// regenerate session cookie with correct expiration. seems to work to resolve PHP assigning random session expiration times sometimes...
-        }
     }
 
     /**
     * Sets the current error produced by verify()
     *
     * @param string       The error
-    * 
+    *
     * @return void
     */
     private function setLastError($err) {
@@ -472,7 +470,7 @@ class LoginService {
     * Generates a hash to store the cookie with
     *
     * @param int $userId   The user ID
-    * 
+    *
     * @return string       The hash
     */
     private function generateCookieHash($userId) {
@@ -516,13 +514,12 @@ class LoginService {
     * Deletes a remember-me file.
     *
     * @param string $cookieHash     The hash for the cookie filename
-    * @param string $reason         Why, for whoever reads the calling code.
     *
     * @return bool                  Whether something was removed or not.
     */
-    private function clearCookie($cookieHash,$reason=null) {
+    private function clearCookie($cookieHash) {
         $cookieHash = preg_replace("/[^A-Za-z0-9]/", '', $cookieHash);
-        $cookieFile = $this->_cookiePath. $cookieHash . ".txt"; 
+        $cookieFile = $this->_cookiePath. $cookieHash . ".txt";
         if (file_exists($cookieFile)) {
             @unlink($cookieFile);
             return true;
@@ -539,7 +536,7 @@ class LoginService {
      *                              came from the browser, and is only written to if its file already exists
      *                              and belongs to the logged in user: a browser must never be able to choose
      *                              a value and have it become a valid login.
-     * 
+     *
      * @return void
      */
     private function writeCookieData($cookieHash, $create = false) {
@@ -591,104 +588,92 @@ class LoginService {
 
     /**
     * Verifies a user's login details and returns success
-    * 
+    *
     * @param string $username  The username
     * @param string $password  The password
-    * 
+    *
     * @return bool
     */
     public function verify($username, $password) {
-        // Query database for user with matching username
-        $username=trim((string)$username);
-		
-		$query = "SELECT * FROM ".$this->_dbTable." WHERE ".$this->_dbFields["username"]." = :username";
-		if(!empty($this->_extraCondition)){
-			$query = $query . " AND ".$this->_extraCondition;
-		}
-		
-        $stmt = $this->_pdo->prepare($query);
-        $stmt->execute([":username" => $username]);
-        $user = $stmt->fetch(\PDO::FETCH_ASSOC);
-        // Check if user was found
-        if (!empty($user)) {
-            // Verify password
-            if (password_verify((string)$password, (string)$user[$this->_dbFields["password"]])) {
-                // Password is correct
-                return true;
-            } else {
-                // Password is incorrect
-                $this->setLastError("Login details incorrect.");
-                return false;
-            }
-        } else {
+        return $this->checkCredentials($username, $password) !== null;
+    }
+
+    /**
+    * Looks a user up by username and checks the password.
+    *
+    * @param string $username  The username
+    * @param string $password  The password
+    *
+    * @return array|null       The user's row, or null (and an error for getLastError()) if the details are wrong
+    */
+    private function checkCredentials($username, $password) {
+        $user = $this->fetchUser("username", trim((string)$username));
+        if (!empty($user) && password_verify((string)$password, (string)$user[$this->_dbFields["password"]])) {
+            return $user;
+        }
+        if (empty($user)) {
             // User not found. Same message as a wrong password, and the same work done (a password
             // hash takes a noticeable time), so neither the answer nor how long it took tells
             // anybody which usernames exist.
             password_hash((string)$password, PASSWORD_DEFAULT);
-            $this->setLastError("Login details incorrect.");
-            return false;
         }
-    }
-
-    /**
-    * Gets a user's ID from their username.
-    * 
-    * @param string $username  The username
-    * 
-    * @return integer
-    */
-    private function getUserIdByUsername($username) {
-        $username=trim((string)$username);
-        // Query the database for the user ID
-		
-		$query = "SELECT * FROM ".$this->_dbTable." WHERE ".$this->_dbFields["username"]." = :username";
-		if(!empty($this->_extraCondition)){
-			$query = $query . " AND ".$this->_extraCondition;
-		}
-		
-        $stmt = $this->_pdo->prepare($query);
-        $stmt->execute([":username" => $username]);
-        $user = $stmt->fetch(\PDO::FETCH_ASSOC);
-        // If the user was found, return the user ID
-        if ($user) {
-            return $user[$this->_dbFields["id"]];
-        }
-        // If the user was not found, return null
+        $this->setLastError("Login details incorrect.");
         return null;
     }
 
     /**
+    * Fetches one user by one of the configured fields, with the extra condition applied.
+    *
+    * @param string $field  id|username
+    * @param mixed  $value  What to look for
+    *
+    * @return array|bool    The user's row, or false if there is no such user
+    */
+    private function fetchUser($field, $value) {
+        $query = "SELECT * FROM ".$this->_dbTable." WHERE ".$this->_dbFields[$field]." = :value";
+        if(!empty($this->_extraCondition)){
+            $query = $query . " AND (".$this->_extraCondition.")";//in brackets, or an OR in it would let any username through
+        }
+        $stmt = $this->_pdo->prepare($query);
+        $stmt->execute([":value" => $value]);
+        return $stmt->fetch(\PDO::FETCH_ASSOC);
+    }
+
+    /**
     * Verifies a passed username and password, and logs a user in, either with or without cookie login extension.
-    * 
+    *
     * @param string $username   The username
     * @param string $password   The password
     * @param bool $rememberMe   Extend login lifetime using cookies.
-    * 
+    *
     * @return bool
     */
     public function login($username, $password, $rememberMe) {
-        $username=trim((string)$username);
-        // Verify the username and password
-        if (!$this->verify($username, $password)) {
+        $user = $this->checkCredentials($username, $password);
+        if ($user === null) {
             return false;
         }
-        // Get the user ID
-        $user_id = $this->getUserIdByUsername($username);
-        $this->programmaticLogin($user_id,$rememberMe);
+        $this->programmaticLogin($user[$this->_dbFields["id"]],$rememberMe);
         $_SESSION['secure'] = true;
         return true;
     }
 
     /**
     * Performs the actions that log the user in. Can also be used to programatically force a login, for instance if you implement security challenges with 2fa.
-    * 
+    *
     * @param integer    $userId         The user's ID.
     * @param bool       $rememberMe     Extend login lifetime using cookies.
-    * 
+    *
     * @return void
     */
     public function programmaticLogin($userId, $rememberMe) {
         $userId=(int)$userId;
+        // A new session id for the logged in session, and the old one's file deleted: an id that
+        // somebody saw or planted before the login is worth nothing after it. It also sends the
+        // session cookie again, so its lifetime counts from the login and not from the first visit.
+        if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+            @session_regenerate_id(true);
+        }
         // The bag stays when the same user logs in again (asked for their password on a secure
         // page, say). Anybody else starts with an empty one.
         $sameUser = isset($_SESSION['user_id']) && intval($_SESSION['user_id']) === $userId;
@@ -703,7 +688,7 @@ class LoginService {
         // so the old hash stops working.
         $oldHash = is_array($_COOKIE) && array_key_exists($this->_cookieName,$_COOKIE) ? $_COOKIE[$this->_cookieName] : null;
         if (!empty($oldHash)) {
-            $this->clearCookie($oldHash,"new login");
+            $this->clearCookie($oldHash);
             unset($_COOKIE[$this->_cookieName]);
             if (!$rememberMe) {
                 $this->sendRememberCookie('', time() - 3600);
@@ -724,7 +709,7 @@ class LoginService {
 
     /**
     * Logs the user out.
-    * 
+    *
     * @return void
     */
     public function logout() {
@@ -745,7 +730,7 @@ class LoginService {
         $this->dropSession();
         $cookieHash = is_array($_COOKIE) && array_key_exists($this->_cookieName,$_COOKIE) ? $_COOKIE[$this->_cookieName] :  null;
         if(!empty($cookieHash)) {
-            $this->clearCookie($cookieHash,"logout");
+            $this->clearCookie($cookieHash);
         }
         // Delete remember me cookie
         $this->sendRememberCookie('', time() - 3600);
@@ -771,38 +756,23 @@ class LoginService {
 
     /**
     * Returns the user object associated with the login session.
-    * 
+    *
     * @return mixed
     */
     public function getUser() {
-        // Check if user is logged in
-        if ($this->isLoggedIn()) {
-            // Get user id from session
-            $userId = $_SESSION['user_id'];
-            // Query database for user details	
-			
-			$query = "SELECT * FROM ".$this->_dbTable." WHERE ".$this->_dbFields["id"]." = :user_id";
-			if(!empty($this->_extraCondition)){
-				$query = $query . " AND ".$this->_extraCondition;
-			}
-						
-            $stmt = $this->_pdo->prepare($query);
-            $stmt->execute([":user_id" => $userId]);
-            $user = $stmt->fetch(\PDO::FETCH_ASSOC);
-            // Return user details as associative array
-            return $user;
-        } else {
-            // User is not logged in so return null
+        // Not logged in: null. Otherwise the user's row as an associative array.
+        if (!$this->isLoggedIn()) {
             return null;
         }
+        return $this->fetchUser("id", $_SESSION['user_id']);
     }
 
     /**
     * Creates a user
-    * 
+    *
     * @param string $username   The username
     * @param string $password   The password
-    * 
+    *
     * @return integer|bool          Successful or not, if successful, a user id.
     */
     public function createUser($username,$password) {
@@ -824,7 +794,7 @@ class LoginService {
 
     /**
     * Checks whether the user is logged in, and performs some security checks.
-    * 
+    *
     * @return bool
     */
     public function isLoggedIn() {

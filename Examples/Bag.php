@@ -46,7 +46,7 @@ if($_SERVER['REQUEST_METHOD']=="POST"){
 
 if($login_service->isLoggedIn()){
     $user = $login_service->getUser();
-    echo "Logged in as ".$user['email'].". Store a value below:";
+    echo "Logged in as ".htmlspecialchars($user['email']).". Store a value below:";
     $yourvalue = $login_service->get("yourkey");
     // Display key/value storage form
     ?>
@@ -59,7 +59,7 @@ if($login_service->isLoggedIn()){
         <input type="hidden" name="action" value="store"/>
         <input type="submit" value="Save"/>
     </form>
-    Previously saved value is: <?php echo $yourvalue; ?>
+    Previously saved value is: <?php echo htmlspecialchars((string)$yourvalue); // always escape what a visitor typed before showing it ?>
     <?php
     echo '<hr/>';
 } else {

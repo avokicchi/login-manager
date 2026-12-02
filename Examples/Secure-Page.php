@@ -40,7 +40,7 @@ if($_SERVER['REQUEST_METHOD']=="POST"){
 
 if($login_service->isLoggedIn()){
     $user = $login_service->getUser();
-    echo "Logged in as ".$user['email'];
+    echo "Logged in as ".htmlspecialchars($user['email']);
     echo '<hr/>';
     // Check if login is through a session (secure) or a cookie (not secure)
 
