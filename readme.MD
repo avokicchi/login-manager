@@ -115,6 +115,4 @@ If you want that kind of functionality, I would at the moment probably recommend
 
 Not included either: protection against somebody trying passwords over and over, and CSRF tokens for your forms. If your project is open to the world, add those yourself.
 
-I hope this is useful to anyone. ~ Avo
-
-In the future, I will create a small demo project that goes into more detail and shows how to use this library with dependency injection.
+I hope this is useful to anyone. ~ Cachecat
