@@ -28,6 +28,7 @@ class LoginService {
     ];
 
     private $_inactivityTimeout = 7 * 24 * 60 * 60;//one week
+    private $_autoPurge = 100;//init() clears out expired remember-me files on about one request in this many. 0 = never.
 
     private $_debugLogs = false;
     private $_logPath = null;
@@ -36,7 +37,7 @@ class LoginService {
     /**
     * Instantiates the Login class.
     *
-    * @param object $pdo            Database connection, \PDO object.
+    * @param object $pdo            Database connection, \PDO object. May be null in a script that only calls purgeExpired().
     * @param string $cookieName     name of your cookie.
     *
     * @return void
@@ -65,6 +66,51 @@ class LoginService {
     */
     public function setStoragePath($path) {
         $this->_cookiePath = rtrim(str_replace("\\", "/", $path), "/") . "/";
+    }
+
+    /**
+    * Deletes the remember-me files nobody has used for longer than the inactivity timeout: logins
+    * that were never logged out of (a browser that never came back) would otherwise stay on disk
+    * for good. init() does this by itself every so often (see setAutoPurge()); call it from a
+    * cronjob if you'd rather. It goes by each file's modification time, which every use of a
+    * remember-me login renews, and needs the same storage path and inactivity timeout as your
+    * site, but no database connection and no init().
+    *
+    * @return int  How many files were deleted.
+    */
+    public function purgeExpired() {
+        $removed = 0;
+        $cutoff = time() - $this->_inactivityTimeout;
+        $files = is_dir($this->_cookiePath) ? @scandir($this->_cookiePath) : false;
+        if ($files === false) {
+            return 0;
+        }
+        clearstatcache();
+        foreach ($files as $file) {
+            if (!preg_match('/^[A-Za-z0-9]+\.txt$/', $file)) {
+                continue;//only our own files: not the log, not .htaccess
+            }
+            $mtime = @filemtime($this->_cookiePath . $file);
+            if ($mtime !== false && $mtime < $cutoff && @unlink($this->_cookiePath . $file)) {
+                $removed++;
+            }
+        }
+        if ($removed > 0) {
+            $this->logText("purgeExpired: deleted " . $removed . " expired remember-me file(s)");
+        }
+        return $removed;
+    }
+
+    /**
+    * How often init() clears out expired remember-me files by itself. Call it before init().
+    *
+    * @param int $oneIn  On average once every this many requests (100 by default). 0 switches it
+    *                    off, for when a cronjob calls purgeExpired().
+    *
+    * @return void
+    */
+    public function setAutoPurge($oneIn) {
+        $this->_autoPurge = max(0, (int)$oneIn);
     }
 
     /**
@@ -166,7 +212,9 @@ class LoginService {
     */
     public function set($key,$value) {
         if($this->isLoggedIn()) {
-            $bag = $_SESSION['bag'];
+            if(!isset($_SESSION['bag']) || !is_array($_SESSION['bag'])) {
+                $_SESSION['bag'] = [];
+            }
             $_SESSION['bag'][$key] = $value;
             // There's only a cookie if Remember Me is on.
             if(isset($_COOKIE) && array_key_exists($this->_cookieName,$_COOKIE)) {
@@ -181,35 +229,35 @@ class LoginService {
     * Returns the value for a key for something you assigned with set()
     *
     * @param string $key    The key
-    * 
+    *
     * @return mixed
     */
     public function get($key) {
-        if($this->isLoggedIn()) {
-            // Try to get from session, if not, then from cookie.
-            $bag = isset($_SESSION['bag']) && !empty($_SESSION['bag']) && array_key_exists($key,$_SESSION['bag']) ? $_SESSION['bag'] : null;
-            if(!empty($bag)) return $bag[$key];
-            $cookieHash = array_key_exists($this->_cookieName,$_COOKIE) ? $_COOKIE[$this->_cookieName] : null;
-            if(empty($cookieHash)) Return null;
-            $cookieHash = preg_replace("/[^A-Za-z0-9]/", '', $cookieHash);
-            $cookieFile = $this->_cookiePath. $cookieHash . ".txt"; 
-            if (file_exists($cookieFile)) {
-                $data = unserialize(file_get_contents($cookieFile));
-                $bag =  $data["bag"];
-                return array_key_exists($key,$bag) ? $bag[$key] : null;
-            } else {
-                return null;
-            }
-        } else {
+        if(!$this->isLoggedIn()) {
             return null;
         }
+        // Try to get from session, if not, then from cookie.
+        if(isset($_SESSION['bag']) && is_array($_SESSION['bag']) && array_key_exists($key,$_SESSION['bag'])) {
+            return $_SESSION['bag'][$key];
+        }
+        $cookieHash = is_array($_COOKIE) && array_key_exists($this->_cookieName,$_COOKIE) ? $_COOKIE[$this->_cookieName] : null;
+        if(empty($cookieHash)) {
+            return null;
+        }
+        $data = $this->readCookieData($cookieHash);
+        // Only this user's own file counts, whatever the browser's cookie says.
+        if($data === null || !array_key_exists("user_id",$data) || intval($data["user_id"]) !== intval($_SESSION['user_id'])) {
+            return null;
+        }
+        $bag = isset($data["bag"]) && is_array($data["bag"]) ? $data["bag"] : [];
+        return array_key_exists($key,$bag) ? $bag[$key] : null;
     }
 
     /**
     * Allows overriding default database table name.
     *
     * @param string $tableName  New db table name
-    * 
+    *
     * @return void
     */
     public function setUserTableName($tableName) {
@@ -364,8 +412,8 @@ class LoginService {
                         //Restore session state directly instead of calling programmaticLogin,
                         //which would generate a new cookie hash and a new file.
                         $_SESSION['user_id'] = $userId;
-                        $_SESSION['user_agent'] = $_SERVER['HTTP_USER_AGENT'];
-                        $_SESSION['ip'] = $_SERVER['REMOTE_ADDR'];
+                        $_SESSION['user_agent'] = $this->server('HTTP_USER_AGENT');
+                        $_SESSION['ip'] = $this->server('REMOTE_ADDR');
                         $_SESSION['bag'] = $bag;
                         $_SESSION['secure'] = false;
 
@@ -379,6 +427,9 @@ class LoginService {
                     }
                 }
             }
+        }
+        if ($this->_autoPurge > 0 && mt_rand(1, $this->_autoPurge) === 1) {
+            $this->purgeExpired();
         }
         if(!$this->isLoggedIn()) {
             @session_regenerate_id();// regenerate session cookie with correct expiration. seems to work to resolve PHP assigning random session expiration times sometimes...
@@ -399,10 +450,22 @@ class LoginService {
     /**
     * Gets the last error produced by verify()
     *
-    * @return string       The error
+    * @return string|null  The error, or null if there hasn't been one
     */
     public function getLastError() {
-        return $_SESSION['last_login_error'];
+        return isset($_SESSION['last_login_error']) ? $_SESSION['last_login_error'] : null;
+    }
+
+    /**
+    * A value from $_SERVER, or null if the request didn't come with one: a client that sends no
+    * user agent (curl, a monitoring check) is still a client.
+    *
+    * @param string $key  HTTP_USER_AGENT, REMOTE_ADDR, ...
+    *
+    * @return string|null
+    */
+    private function server($key) {
+        return isset($_SERVER[$key]) ? $_SERVER[$key] : null;
     }
 
     /**
@@ -423,28 +486,38 @@ class LoginService {
     }
 
     /**
-    * Retrieves the user's ID from the cookie
+    * Reads a remember-me file, waiting for anybody who is in the middle of writing it: read
+    * without the lock, a file caught half-written is empty and looks like no login at all.
     *
-    * @param string $cookieHash   The hash for the the cookie filename
-    * 
-    * @return int|bool            The user ID or false if the hash is invalid or the file doesn't exist
+    * @param string $cookieHash   The hash for the cookie filename
+    *
+    * @return array|null          What the file holds (user_id, last_activity, bag), or null if there is no such file or it can't be read
     */
-    private function getUserIDFromCookie($cookieHash) {
+    private function readCookieData($cookieHash) {
         $cookieHash = preg_replace("/[^A-Za-z0-9]/", '', $cookieHash);
-        $cookieFile = $this->_cookiePath. $cookieHash . ".txt"; 
-        if (file_exists($cookieFile)) {
-            $data = unserialize(file_get_contents($cookieFile));
-            return intval($data["user_id"]);
-        } else {
-            return false;
+        if ($cookieHash === '') {
+            return null;
         }
+        $fp = @fopen($this->_cookiePath . $cookieHash . ".txt", 'r');
+        if ($fp === false) {
+            return null;
+        }
+        if (!flock($fp, LOCK_SH)) {
+            fclose($fp);
+            return null;
+        }
+        $data = @unserialize((string)stream_get_contents($fp));
+        flock($fp, LOCK_UN);
+        fclose($fp);
+        return is_array($data) ? $data : null;
     }
 
     /**
-    * Retrieves the user's last activity timestamp from the cookie
+    * Deletes a remember-me file.
     *
-    * @param string $cookieHash     The hash for the the cookie filename
-    * 
+    * @param string $cookieHash     The hash for the cookie filename
+    * @param string $reason         Why, for whoever reads the calling code.
+    *
     * @return bool                  Whether something was removed or not.
     */
     private function clearCookie($cookieHash,$reason=null) {
@@ -453,35 +526,6 @@ class LoginService {
         if (file_exists($cookieFile)) {
             @unlink($cookieFile);
             return true;
-        } else {
-            return false;
-        }
-    }
-
-    /**
-     * Retrieves the user's last activity timestamp from the cookie
-     *
-     * @param string $cookieHash   The hash for the the cookie filename
-     * 
-     * @return int|bool            The last activity timestamp or false if the hash is invalid or the file doesn't exist
-     */
-    private function getLastActivityFromCookie($cookieHash) {
-        $cookieHash = preg_replace("/[^A-Za-z0-9]/", '', $cookieHash);
-        $cookieFile = $this->_cookiePath. $cookieHash . ".txt"; 
-        if (file_exists($cookieFile)) {
-            $data = unserialize(file_get_contents($cookieFile));
-            return intval($data["last_activity"]);
-        } else {
-            return false;
-        }
-    }
-
-    private function getBagFromCookie($cookieHash) {
-        $cookieHash = preg_replace("/[^A-Za-z0-9]/", '', $cookieHash);
-        $cookieFile = $this->_cookiePath. $cookieHash . ".txt"; 
-        if (file_exists($cookieFile)) {
-            $data = unserialize(file_get_contents($cookieFile));
-            return $data["bag"];
         } else {
             return false;
         }
@@ -555,7 +599,7 @@ class LoginService {
     */
     public function verify($username, $password) {
         // Query database for user with matching username
-        $username=trim($username);
+        $username=trim((string)$username);
 		
 		$query = "SELECT * FROM ".$this->_dbTable." WHERE ".$this->_dbFields["username"]." = :username";
 		if(!empty($this->_extraCondition)){
@@ -568,7 +612,7 @@ class LoginService {
         // Check if user was found
         if (!empty($user)) {
             // Verify password
-            if (password_verify($password, $user[$this->_dbFields["password"]])) {
+            if (password_verify((string)$password, (string)$user[$this->_dbFields["password"]])) {
                 // Password is correct
                 return true;
             } else {
@@ -594,7 +638,7 @@ class LoginService {
     * @return integer
     */
     private function getUserIdByUsername($username) {
-        $username=trim($username);
+        $username=trim((string)$username);
         // Query the database for the user ID
 		
 		$query = "SELECT * FROM ".$this->_dbTable." WHERE ".$this->_dbFields["username"]." = :username";
@@ -623,7 +667,7 @@ class LoginService {
     * @return bool
     */
     public function login($username, $password, $rememberMe) {
-        $username=trim($username);
+        $username=trim((string)$username);
         // Verify the username and password
         if (!$this->verify($username, $password)) {
             return false;
@@ -632,7 +676,6 @@ class LoginService {
         $user_id = $this->getUserIdByUsername($username);
         $this->programmaticLogin($user_id,$rememberMe);
         $_SESSION['secure'] = true;
-        $_SESSION['bag'] = [];
         return true;
     }
 
@@ -646,10 +689,16 @@ class LoginService {
     */
     public function programmaticLogin($userId, $rememberMe) {
         $userId=(int)$userId;
+        // The bag stays when the same user logs in again (asked for their password on a secure
+        // page, say). Anybody else starts with an empty one.
+        $sameUser = isset($_SESSION['user_id']) && intval($_SESSION['user_id']) === $userId;
+        if (!$sameUser || !isset($_SESSION['bag']) || !is_array($_SESSION['bag'])) {
+            $_SESSION['bag'] = [];
+        }
         // Set session variables
         $_SESSION['user_id'] = $userId;
-        $_SESSION['user_agent'] = $_SERVER['HTTP_USER_AGENT'];
-        $_SESSION['ip'] = $_SERVER['REMOTE_ADDR'];
+        $_SESSION['user_agent'] = $this->server('HTTP_USER_AGENT');
+        $_SESSION['ip'] = $this->server('REMOTE_ADDR');
         // A new login replaces the remember-me login this browser came with, if any: its file goes,
         // so the old hash stops working.
         $oldHash = is_array($_COOKIE) && array_key_exists($this->_cookieName,$_COOKIE) ? $_COOKIE[$this->_cookieName] : null;
@@ -757,9 +806,16 @@ class LoginService {
     * @return integer|bool          Successful or not, if successful, a user id.
     */
     public function createUser($username,$password) {
-        $stmt = $this->_pdo->prepare("INSERT INTO ".$this->_dbTable." (".$this->_dbFields["username"].",".$this->_dbFields["password"].") VALUES (:username,:password)");
+        $username = trim((string)$username);//verify() trims what's typed in, so a name stored with spaces round it could never log in
+        if ($username === '') {
+            return false;
+        }
         try {
-            $stmt->execute([":username" => $username, ":password" => password_hash($password, PASSWORD_DEFAULT)]);
+            $stmt = $this->_pdo->prepare("INSERT INTO ".$this->_dbTable." (".$this->_dbFields["username"].",".$this->_dbFields["password"].") VALUES (:username,:password)");
+            // A PDO connection that isn't in exception mode says false rather than throwing.
+            if (!$stmt || !$stmt->execute([":username" => $username, ":password" => password_hash((string)$password, PASSWORD_DEFAULT)])) {
+                return false;
+            }
             return $this->_pdo->lastInsertId();
         } catch(\Throwable $e){
             return false;
@@ -775,7 +831,7 @@ class LoginService {
         // Check if user ID is set in session
         if (isset($_SESSION['user_id'])) {
             // Verify user agent/ip
-            if (isset($_SESSION['ip']) && $_SESSION['user_agent'] === $_SERVER['HTTP_USER_AGENT'] && $_SESSION['ip']===$_SERVER['REMOTE_ADDR']) {
+            if (isset($_SESSION['ip']) && array_key_exists('user_agent',$_SESSION) && $_SESSION['user_agent'] === $this->server('HTTP_USER_AGENT') && $_SESSION['ip']===$this->server('REMOTE_ADDR')) {
                 // User is logged in
                 return true;
             } else {

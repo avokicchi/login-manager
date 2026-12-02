@@ -30,6 +30,13 @@ Remember-me logins are files, by default in `cache/sessions/` inside this packag
 
 	$login_service->setStoragePath("/var/www/private/login-sessions");
 
+Remember-me logins nobody has used for longer than the inactivity timeout are deleted automatically, on about one request in a hundred. If you would rather do that from a cronjob, switch it off with `$login_service->setAutoPurge(0);` before `init()` and run a script like this one. It needs no database connection, but it must use the same storage path and inactivity timeout as your site:
+
+	require_once 'vendor/autoload.php';
+	$login_service = new \Avokicchi\LoginManager\LoginService(null);
+	$login_service->setStoragePath("/var/www/private/login-sessions");
+	echo $login_service->purgeExpired()." expired logins removed\n";
+
 **Notes**
 I will not extend this library with password recovery, email validation, or two-factor authentication as that goes way beyond the scope of this and would require including libraries and defeats the point of this, which is to provide a simple login system for simple (personal use) projects, or a basic login system to build on top of. 
 
