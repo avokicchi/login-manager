@@ -14,6 +14,7 @@ class LoginService {
     private $_cookiePath = null;
     private $_cookieDomain = '';
     private $_urlPath="/";
+    private $_secure=false;
     private $_sessionLifetime=1800;
     private $_pdo=null;
 	private $_extraCondition=null;
@@ -42,12 +43,9 @@ class LoginService {
     */
     function __construct($pdo,$cookieName="_youridx") {
         $this->_pdo=$pdo;
-        $this->_cookiePath = __DIR__.DIRECTORY_SEPARATOR."..".DIRECTORY_SEPARATOR."..".DIRECTORY_SEPARATOR."..".DIRECTORY_SEPARATOR."cache".DIRECTORY_SEPARATOR."sessions".DIRECTORY_SEPARATOR;//outside your publicly shared documentroot.
+        $this->_cookiePath = __DIR__.DIRECTORY_SEPARATOR."..".DIRECTORY_SEPARATOR."..".DIRECTORY_SEPARATOR."..".DIRECTORY_SEPARATOR."cache".DIRECTORY_SEPARATOR."sessions".DIRECTORY_SEPARATOR;//the package's own folder: under vendor/, so move it with setStoragePath() if vendor/ is inside your documentroot.
         $this->_cookieName = $cookieName;
         $this->_cookiePath=str_replace("\\", "/", $this->_cookiePath);
-        if(!is_dir($this->_cookiePath)){
-            @mkdir($this->_cookiePath,0777,true);
-        }
         // Short per-request id so concurrent requests can be distinguished in the log.
         try {
             $this->_requestId = substr(bin2hex(random_bytes(4)), 0, 8);
@@ -57,11 +55,76 @@ class LoginService {
     }
 
     /**
-    * Enables/disables verbose logging to a file. Off by default.
+    * Sets the folder the remember-me files (and the debug log) are kept in. Call it before init().
+    * It should be outside your publicly shared documentroot. The default is cache/sessions/ inside
+    * this package, which is under vendor/ and is emptied whenever the package is reinstalled.
+    *
+    * @param string $path  Absolute path to a folder the webserver can write to. Created if missing.
+    *
+    * @return void
+    */
+    public function setStoragePath($path) {
+        $this->_cookiePath = rtrim(str_replace("\\", "/", $path), "/") . "/";
+    }
+
+    /**
+    * Creates the storage folder if it isn't there yet, with a .htaccess that refuses every
+    * web request, in case the folder does end up inside the documentroot (Apache only).
+    *
+    * @return void
+    */
+    private function ensureStorage() {
+        if (!is_dir($this->_cookiePath)) {
+            @mkdir($this->_cookiePath, 0700, true);
+        }
+        $htaccess = $this->_cookiePath . ".htaccess";
+        if (is_dir($this->_cookiePath) && !file_exists($htaccess)) {
+            @file_put_contents($htaccess, "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n");
+        }
+    }
+
+    /**
+    * A short fingerprint of a secret (session id, remember-me hash) for the debug log: enough to
+    * tell two apart and follow one through the log, useless for logging in with.
+    *
+    * @param string $secret  The secret.
+    *
+    * @return string
+    */
+    private function mask($secret) {
+        return substr(hash('sha256', (string)$secret), 0, 8);
+    }
+
+    /**
+    * Sends the remember-me cookie: never readable by scripts, HTTPS-only when the site is on HTTPS.
+    *
+    * @param string $value    The cookie hash, or '' to delete it.
+    * @param int    $expires  Expiry timestamp.
+    *
+    * @return void
+    */
+    private function sendRememberCookie($value, $expires) {
+        if (PHP_VERSION_ID >= 70300) {
+            setcookie($this->_cookieName, $value, [
+                'expires' => $expires,
+                'path' => $this->_urlPath,
+                'domain' => $this->_cookieDomain,
+                'secure' => $this->_secure,
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]);
+        } else {
+            setcookie($this->_cookieName, $value, $expires, $this->_urlPath, $this->_cookieDomain, $this->_secure, true);
+        }
+    }
+
+    /**
+    * Enables/disables verbose logging to a file. Off by default. Session ids and remember-me
+    * hashes are logged as short fingerprints, never in full.
     *
     * @param bool        $enabled  Turn logging on or off.
     * @param string|null $logPath  Optional absolute path to the log file. Defaults to
-    *                              <cookiePath>/loginmanager.log (already outside the docroot).
+    *                              <storage path>/loginmanager.log (see setStoragePath()).
     *
     * @return void
     */
@@ -219,6 +282,8 @@ class LoginService {
         $this->_urlPath=$path;
         $this->_cookieDomain=$domain;
         $secure = !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off';
+        $this->_secure=$secure;
+        $this->ensureStorage();
         // Start the session
         ini_set('session.cookie_lifetime', $this->_sessionLifetime);
         session_name('SESSID'.strtoupper($this->_cookieName));
@@ -227,12 +292,12 @@ class LoginService {
 	    $path ?? '/',
 	    $domain,
 	    $secure,
-	    $secure // httponly
+	    true // httponly
 	);
-        session_start(['cookie_secure' => $secure,'cookie_httponly' => $secure,'cookie_path' => $path==null ? '/' : $path]);
+        session_start(['cookie_secure' => $secure,'cookie_httponly' => true,'cookie_path' => $path==null ? '/' : $path]);
 
         $this->logText("init() path=" . $path . " domain=" . $domain . " secure=" . ($secure ? '1' : '0')
-            . " sessionId=" . session_id()
+            . " sessionId~" . $this->mask(session_id())
             . " hasRememberCookie=" . (isset($_COOKIE[$this->_cookieName]) ? '1' : '0')
             . " sessionUserId=" . (isset($_SESSION['user_id']) ? $_SESSION['user_id'] : 'unset'));
         //If user is not logged in with a session, but there is a cookie present,
@@ -244,7 +309,7 @@ class LoginService {
             $cookieHash = preg_replace("/[^A-Za-z0-9]/", '', $cookieHash);
             $cookieFile = $this->_cookiePath . $cookieHash . ".txt";
 
-            $this->logText("cookie restore: attempting hash=" . $cookieHash);
+            $this->logText("cookie restore: attempting hash~" . $this->mask($cookieHash));
 
             //Lock the cookie file to serialize concurrent requests. Without this, two requests
             //racing through init() could each delete the file and rotate the hash, causing one
@@ -253,11 +318,11 @@ class LoginService {
             if (!file_exists($cookieFile)) {
                 //File is gone (concurrent request already rotated it, or never existed).
                 //Skip restoration rather than logging the user out.
-                $this->logText("cookie restore: file does not exist for hash=" . $cookieHash . ", skipping (no logout)");
+                $this->logText("cookie restore: file does not exist for hash~" . $this->mask($cookieHash) . ", skipping (no logout)");
             } else {
                 $fp = @fopen($cookieFile, 'r+');
                 if ($fp === false || !flock($fp, LOCK_EX)) {//flock is blocking; concurrent requests queue up.
-                    $this->logText("cookie restore: failed to open/lock file for hash=" . $cookieHash . ", skipping");
+                    $this->logText("cookie restore: failed to open/lock file for hash~" . $this->mask($cookieHash) . ", skipping");
                     if ($fp) fclose($fp);
                 } else {
                     $size = filesize($cookieFile);
@@ -272,7 +337,7 @@ class LoginService {
                     $bag = is_array($data) && isset($data["bag"]) ? $data["bag"] : [];
 
                     $weekAgo = time() - $this->_inactivityTimeout;
-                    $this->logText("cookie restore: hash=" . $cookieHash . " userId=" . $userId
+                    $this->logText("cookie restore: hash~" . $this->mask($cookieHash) . " userId=" . $userId
                         . " lastActivity=" . $lastActivity . " weekAgo=" . $weekAgo
                         . " inactiveFor=" . (time() - $lastActivity) . "s"
                         . " bagSize=" . (is_array($bag) ? count($bag) : 0));
@@ -305,10 +370,10 @@ class LoginService {
                         $_SESSION['secure'] = false;
 
                         //Refresh the cookie expiration in the browser
-                        setcookie($this->_cookieName, $cookieHash, time() + $this->_inactivityTimeout, $this->_urlPath, $this->_cookieDomain);
-                        $this->logText("cookie restore: RESTORED userId=" . $userId . " hash=" . $cookieHash . " (no rotation)");
+                        $this->sendRememberCookie($cookieHash, time() + $this->_inactivityTimeout);
+                        $this->logText("cookie restore: RESTORED userId=" . $userId . " hash~" . $this->mask($cookieHash) . " (no rotation)");
                     } else {
-                        $this->logText("cookie restore: file had no valid userId for hash=" . $cookieHash . ", skipping");
+                        $this->logText("cookie restore: file had no valid userId for hash~" . $this->mask($cookieHash) . ", skipping");
                         flock($fp, LOCK_UN);
                         fclose($fp);
                     }
@@ -456,7 +521,7 @@ class LoginService {
             rewind($fp);
             $existing = @unserialize(fread($fp, $size));
             if (is_array($existing) && isset($existing["bag"]) && is_array($existing["bag"])) {
-                $data["bag"] = array_merge($existing["bag"], $data["bag"]);
+                $data["bag"] = array_replace($existing["bag"], $data["bag"]);//not array_merge: that renumbers numeric keys
             }
         }
         ftruncate($fp, 0);
@@ -573,8 +638,8 @@ class LoginService {
         if ($rememberMe) {
             $cookieHash = $this->generateCookieHash($userId);
             $this->writeCookieData($cookieHash);
-            setcookie($this->_cookieName, $cookieHash, time() + $this->_inactivityTimeout, $this->_urlPath,$this->_cookieDomain);
-            $this->logText("programmaticLogin: userId=" . $userId . " rememberMe=1 newHash=" . $cookieHash
+            $this->sendRememberCookie($cookieHash, time() + $this->_inactivityTimeout);
+            $this->logText("programmaticLogin: userId=" . $userId . " rememberMe=1 newHash~" . $this->mask($cookieHash)
                 . " urlPath=" . $this->_urlPath . " domain=" . $this->_cookieDomain);
         } else {
             $this->logText("programmaticLogin: userId=" . $userId . " rememberMe=0 (no cookie set)");
@@ -601,24 +666,31 @@ class LoginService {
                 . " sessionUserId=" . (isset($_SESSION['user_id']) ? $_SESSION['user_id'] : 'unset')
                 . " hasRememberCookie=" . (isset($_COOKIE[$this->_cookieName]) ? '1' : '0'));
         }
-        // Clear session data
-        $_SESSION = [];
-        // Delete session cookie
-        $params = session_get_cookie_params();
-        setcookie(session_name(), '', time() - 42000,
-            $params["path"], 
-            $params["domain"],
-            $params["secure"], 
-            $params["httponly"]
-        );
+        $this->dropSession();
         $cookieHash = is_array($_COOKIE) && array_key_exists($this->_cookieName,$_COOKIE) ? $_COOKIE[$this->_cookieName] :  null;
         if(!empty($cookieHash)) {
             $this->clearCookie($cookieHash,"logout");
         }
         // Delete remember me cookie
-        setcookie($this->_cookieName, '', time() - 3600,$this->_urlPath,$this->_cookieDomain);
-        // Destroy session
-        session_destroy();
+        $this->sendRememberCookie('', time() - 3600);
+    }
+
+    /**
+    * Throws away the PHP session's data and id and leaves a fresh, empty session running, so
+    * whatever the rest of the request stores (a login right after a logout, say) is still saved.
+    * The remember-me cookie is not touched.
+    *
+    * @return void
+    */
+    private function dropSession() {
+        $_SESSION = [];
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            // A new id, the old session's file deleted. If the page has already started output no
+            // new cookie can be sent, so all that's left is to destroy it.
+            if (headers_sent() || !@session_regenerate_id(true)) {
+                session_destroy();
+            }
+        }
     }
 
     /**
@@ -685,10 +757,13 @@ class LoginService {
                 $sessUa = isset($_SESSION['user_agent']) ? $_SESSION['user_agent'] : '<unset>';
                 $reqIp  = isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '<unset>';
                 $reqUa  = isset($_SERVER['HTTP_USER_AGENT']) ? $_SERVER['HTTP_USER_AGENT'] : '<unset>';
-                $this->logText("isLoggedIn: HIJACK CHECK FAILED, calling logout()."
+                $this->logText("isLoggedIn: HIJACK CHECK FAILED, dropping the session."
                     . " session.ip=" . $sessIp . " request.ip=" . $reqIp
                     . " session.ua=" . $sessUa . " request.ua=" . $reqUa);
-                $this->logout();
+                // Only the session goes: a stolen session id must not be able to delete the real
+                // user's remember-me login, and somebody whose IP changed (a phone changing
+                // network) gets back in through their cookie, as a non-secure login.
+                $this->dropSession();
             }
         }
         // User is not logged in

@@ -24,6 +24,12 @@ To load the library.
  - php 7.2+
  - PDO database connection
 
+**Where remember-me logins are kept**
+
+Remember-me logins are files, by default in `cache/sessions/` inside this package (so under `vendor/`). If your `vendor/` folder is inside your document root, or you don't want everyone logged out when the package is reinstalled, point it somewhere else before calling `init()`:
+
+	$login_service->setStoragePath("/var/www/private/login-sessions");
+
 **Notes**
 I will not extend this library with password recovery, email validation, or two-factor authentication as that goes way beyond the scope of this and would require including libraries and defeats the point of this, which is to provide a simple login system for simple (personal use) projects, or a basic login system to build on top of. 
 
