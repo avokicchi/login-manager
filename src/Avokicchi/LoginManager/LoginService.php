@@ -325,7 +325,7 @@ class LoginService {
                     $this->logText("cookie restore: failed to open/lock file for hash~" . $this->mask($cookieHash) . ", skipping");
                     if ($fp) fclose($fp);
                 } else {
-                    $size = filesize($cookieFile);
+                    $size = fstat($fp)["size"];//not filesize(): that answers from PHP's stat cache, which can be a size from before we held the lock
                     $raw = $size > 0 ? fread($fp, $size) : '';
                     $data = @unserialize($raw);
                     //Track key presence separately from value: user_id=0 is a legitimate id in
@@ -491,10 +491,14 @@ class LoginService {
      * Saves the user's id and current time and key/value storage bag in a file on the server with the hash as the file name.
      *
      * @param string $cookieHash    The cookie hash
+     * @param bool   $create        True only for a hash we have just generated ourselves. Otherwise the hash
+     *                              came from the browser, and is only written to if its file already exists
+     *                              and belongs to the logged in user: a browser must never be able to choose
+     *                              a value and have it become a valid login.
      * 
      * @return void
      */
-    private function writeCookieData($cookieHash) {
+    private function writeCookieData($cookieHash, $create = false) {
         $userId=$_SESSION['user_id'];
         $data = [
             "user_id" => $userId,
@@ -506,7 +510,7 @@ class LoginService {
 
         //Lock for the read-modify-write so concurrent set()/programmaticLogin() calls don't
         //clobber each other or leave the file half-written (which would unserialize to false and look like a missing/expired session
-        $fp = @fopen($cookieFile, 'c+');
+        $fp = @fopen($cookieFile, $create ? 'c+' : 'r+');
         if ($fp === false) {
             return;
         }
@@ -516,10 +520,19 @@ class LoginService {
         }
         //Merge with any existing bag on disk so a concurrent set() in another request
         //isn't overwritten by our stale in-memory copy.
-        $size = filesize($cookieFile);
+        $size = fstat($fp)["size"];//not filesize(): that answers from PHP's stat cache, which can be a size from before we held the lock
+        $existing = null;
         if ($size > 0) {
             rewind($fp);
             $existing = @unserialize(fread($fp, $size));
+        }
+        if (!$create && (!is_array($existing) || !array_key_exists("user_id", $existing) || intval($existing["user_id"]) !== intval($userId))) {
+            $this->logText("writeCookieData: hash~" . $this->mask($cookieHash) . " is not this user's remember-me file, not writing");
+            flock($fp, LOCK_UN);
+            fclose($fp);
+            return;
+        }
+        if ($size > 0) {
             if (is_array($existing) && isset($existing["bag"]) && is_array($existing["bag"])) {
                 $data["bag"] = array_replace($existing["bag"], $data["bag"]);//not array_merge: that renumbers numeric keys
             }
@@ -564,8 +577,11 @@ class LoginService {
                 return false;
             }
         } else {
-            // User not found
-            $this->setLastError("User not found.");
+            // User not found. Same message as a wrong password, and the same work done (a password
+            // hash takes a noticeable time), so neither the answer nor how long it took tells
+            // anybody which usernames exist.
+            password_hash((string)$password, PASSWORD_DEFAULT);
+            $this->setLastError("Login details incorrect.");
             return false;
         }
     }
@@ -634,11 +650,22 @@ class LoginService {
         $_SESSION['user_id'] = $userId;
         $_SESSION['user_agent'] = $_SERVER['HTTP_USER_AGENT'];
         $_SESSION['ip'] = $_SERVER['REMOTE_ADDR'];
+        // A new login replaces the remember-me login this browser came with, if any: its file goes,
+        // so the old hash stops working.
+        $oldHash = is_array($_COOKIE) && array_key_exists($this->_cookieName,$_COOKIE) ? $_COOKIE[$this->_cookieName] : null;
+        if (!empty($oldHash)) {
+            $this->clearCookie($oldHash,"new login");
+            unset($_COOKIE[$this->_cookieName]);
+            if (!$rememberMe) {
+                $this->sendRememberCookie('', time() - 3600);
+            }
+        }
         // Set cookie
         if ($rememberMe) {
             $cookieHash = $this->generateCookieHash($userId);
-            $this->writeCookieData($cookieHash);
+            $this->writeCookieData($cookieHash, true);
             $this->sendRememberCookie($cookieHash, time() + $this->_inactivityTimeout);
+            $_COOKIE[$this->_cookieName] = $cookieHash;//so a set() later in this request writes to the new file
             $this->logText("programmaticLogin: userId=" . $userId . " rememberMe=1 newHash~" . $this->mask($cookieHash)
                 . " urlPath=" . $this->_urlPath . " domain=" . $this->_cookieDomain);
         } else {
